@@ -7,6 +7,9 @@ use prism::events::{ChildEvent, DynEvent, Event, KeyboardEvent, MouseEvent, OnEv
 use uuid::Uuid;
 
 use std::ops::Range;
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+use prism::events::{MouseButton, MouseState};
 
 #[cfg(target_os = "ios")]
 mod ios;
@@ -29,7 +32,108 @@ pub enum Action {
     SetText {edit: SetText, revision: u64},
     Selection {id: Uuid, text: String, range: Range<usize>, revision: u64},
     Keyboard(KeyboardEvent),
-    Mouse(MouseEvent),
+    Mouse {event: MouseEvent, touch: Option<Instant>},
+}
+
+impl Action {
+    pub fn is_paste_link(text: &str) -> bool {
+        let text = text.trim();
+        (text.starts_with("https://") || text.starts_with("http://"))
+            && !text.chars().any(char::is_whitespace)
+    }
+
+    /// Route images and standalone links through the UI so composers can interpret attachments.
+    pub fn paste() -> Self {
+        Self::Keyboard(KeyboardEvent {
+            key: prism::events::Key::Character("v".into()),
+            state: prism::events::KeyboardState::Pressed,
+            modifiers: prism::events::Modifiers {supermeta: true, ..Default::default()},
+        })
+    }
+
+    pub fn mouse(event: MouseEvent, touch: bool) -> Self {
+        Self::Mouse {event, touch: touch.then(Instant::now)}
+    }
+}
+
+/// Native text views deliver touches outside Maverick's touch/momentum path.
+/// Timestamp them before queuing so a busy UI does not inflate fling velocity.
+#[derive(Default)]
+pub struct Momentum {
+    samples: VecDeque<(Instant, (f32, f32))>,
+    origin: (f32, f32),
+    position: (f32, f32),
+    dragged: bool,
+    velocity: (f32, f32),
+    updated: Option<Instant>,
+}
+
+impl Momentum {
+    pub fn stop(&mut self) {*self = Self::default();}
+
+    pub fn touch(&mut self, event: &MouseEvent, time: Instant) {
+        let Some(position) = event.position else {self.stop(); return};
+        match event.state {
+            MouseState::Pressed(MouseButton::Left) => {
+                self.stop();
+                self.origin = position;
+                self.sample(position, time);
+            }
+            MouseState::Scroll(..) if !self.samples.is_empty() => {
+                self.dragged |= (position.0 - self.origin.0).hypot(position.1 - self.origin.1) > 8.0;
+                self.sample(position, time);
+            }
+            MouseState::Released(MouseButton::Left) if !self.samples.is_empty() => {
+                self.sample(position, time);
+                let (first_time, first) = self.samples.front().copied().unwrap();
+                let elapsed = time.saturating_duration_since(first_time).as_secs_f32();
+                if self.dragged && elapsed >= 0.008 {
+                    let velocity = ((first.0 - position.0) / elapsed, (first.1 - position.1) / elapsed);
+                    let speed = velocity.0.hypot(velocity.1);
+                    if speed.is_finite() && speed >= 30.0 {
+                        let scale = (8000.0 / speed).min(1.0);
+                        self.velocity = (velocity.0 * scale, velocity.1 * scale);
+                        self.updated = Some(time);
+                    }
+                }
+                self.samples.clear();
+            }
+            _ => {}
+        }
+    }
+
+    fn sample(&mut self, position: (f32, f32), time: Instant) {
+        self.position = position;
+        self.samples.push_back((time, position));
+        while self.samples.len() > 1 && time.saturating_duration_since(self.samples.front().unwrap().0)
+            > Duration::from_millis(100) {self.samples.pop_front();}
+    }
+
+    pub async fn next(&mut self) -> MouseEvent {
+        loop {
+            let Some(updated) = self.updated else {return std::future::pending().await};
+            // Application futures are polled by the UI event loop, outside Tokio.
+            prism::events::Timer::new((updated + Duration::from_millis(16))
+                .saturating_duration_since(Instant::now())).next().await;
+            if let Some(event) = self.advance(Instant::now()) {return event;}
+        }
+    }
+
+    fn advance(&mut self, now: Instant) -> Option<MouseEvent> {
+        let elapsed = now.saturating_duration_since(self.updated?).as_secs_f32();
+        // Do not jump after a suspended or stalled frame.
+        if elapsed > 0.25 {self.stop(); return None;}
+        // Match Maverick's exponential touch deceleration, integrating over
+        // elapsed time so distance is independent of rendering frame rate.
+        let damping = 2.0;
+        let remaining = (self.velocity.0.hypot(self.velocity.1) / 5.0).ln() / damping;
+        let decay = (-damping * elapsed.min(remaining)).exp();
+        let distance = (1.0 - decay) / damping;
+        let delta = (self.velocity.0 * distance, self.velocity.1 * distance);
+        self.velocity = (self.velocity.0 * decay, self.velocity.1 * decay);
+        self.updated = (elapsed < remaining).then_some(now);
+        Some(MouseEvent {position: Some(self.position), state: MouseState::Scroll(delta.0, delta.1)})
+    }
 }
 
 #[derive(Clone, Debug)]

@@ -23,6 +23,8 @@ pub struct Ramp<A: prism::Application> {
     sender: UnboundedSender<Action>,
     receiver: UnboundedReceiver<Action>,
     revision: u64,
+    native_touch_owns_scroll: bool,
+    native_momentum: native_text::Momentum,
     application: std::marker::PhantomData<A>,
 }
 impl<A: prism::Application> maverick_os::Application for Ramp<A> {
@@ -51,7 +53,9 @@ impl<A: prism::Application> maverick_os::Application for Ramp<A> {
         let air = prism::air::Air::new(air::Air::new(secret, &hardware));
         let prism = prism::Prism::new::<A, _>(hardware::Hardware(hardware), air, window);
         let (sender, receiver) = mpsc::unbounded();
-        Self {prism, sender, receiver, revision: 0, application: std::marker::PhantomData}
+        Self {prism, sender, receiver, revision: 0, native_touch_owns_scroll: false,
+            native_momentum: native_text::Momentum::default(),
+            application: std::marker::PhantomData}
     }
 
     fn on_input(&mut self, input: native::Input) {
@@ -68,11 +72,13 @@ impl<A: prism::Application> maverick_os::Application for Ramp<A> {
                 native::Media::VolumeDown => event::MediaEvent::VolumeDown,
             }),
             native::Input::Resized(window) => {
+                self.native_momentum.stop();
                 self.prism.on_event(event::WindowEvent::Resized(prism::Window {
                     size: window.size, insets: window.insets, is_mobile: window.is_mobile,
                 }));
             }
             native::Input::WindowFocused(focused) => {
+                if !focused {self.native_momentum.stop();}
                 self.prism.on_event(event::WindowEvent::Focused(focused));
                 if !focused {
                     self.prism.on_event(event::MouseEvent {position: None, state: event::MouseState::Moved});
@@ -119,6 +125,20 @@ impl<A: prism::Application> maverick_os::Application for Ramp<A> {
                     self.action(Action::Keyboard(event::KeyboardEvent {key, state, modifiers}));
                 }
                 native::DeviceInput::Mouse(position, state) => {
+                    if matches!(state, native::MouseState::Pressed(_))
+                        || (device != u64::MAX && matches!(state, native::MouseState::Scroll(..))) {
+                        self.native_momentum.stop();
+                    }
+                    // Maverick uses this device ID for touch and its momentum.
+                    // A native text touch bypasses Maverick's touch-start handler,
+                    // so old momentum must not scroll or cancel that newer tap.
+                    if device == u64::MAX {
+                        if matches!(state, native::MouseState::Pressed(_)) {
+                            self.native_touch_owns_scroll = false;
+                        } else if self.native_touch_owns_scroll && matches!(state, native::MouseState::Scroll(..)) {
+                            return;
+                        }
+                    }
                     let button = |button| match button {
                         native::MouseButton::Left => event::MouseButton::Left,
                         native::MouseButton::Middle => event::MouseButton::Middle,
@@ -130,7 +150,7 @@ impl<A: prism::Application> maverick_os::Application for Ramp<A> {
                         native::MouseState::Moved => event::MouseState::Moved,
                         native::MouseState::Scroll(x, y) => event::MouseState::Scroll(x, y),
                     };
-                    self.action(Action::Mouse(event::MouseEvent {position: Some(position), state}));
+                    self.prism.on_event(event::MouseEvent {position: Some(position), state});
                 }
                 native::DeviceInput::CursorEntered => {
                     self.prism.on_event(event::CursorEvent {device, entered: true});
@@ -150,6 +170,7 @@ impl<A: prism::Application> maverick_os::Application for Ramp<A> {
     async fn changed(&mut self) {
         futures::select_biased! {
             action = self.receiver.next().fuse() => self.action(action.unwrap()),
+            event = self.native_momentum.next().fuse() => self.prism.on_event(event),
             _ = self.prism.changed().fuse() => {},
         }
         self.drain_native();
@@ -175,7 +196,17 @@ impl<A: prism::Application> Ramp<A> {
                 self.revision = self.revision.max(revision);
             }
             Action::Keyboard(event) => self.prism.on_event(event),
-            Action::Mouse(event) => self.prism.on_event(event),
+            Action::Mouse {event, touch} => {
+                if let Some(time) = touch {
+                    self.native_momentum.touch(&event, time);
+                } else if matches!(event.state, event::MouseState::Pressed(_) | event::MouseState::Scroll(..)) {
+                    self.native_momentum.stop();
+                }
+                if matches!(event.state, event::MouseState::Pressed(_)) {
+                    self.native_touch_owns_scroll = true;
+                }
+                self.prism.on_event(event);
+            }
         }
     }
 }

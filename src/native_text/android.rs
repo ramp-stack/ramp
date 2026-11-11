@@ -232,7 +232,7 @@ impl NativeText {
             3 => MouseState::Scroll(dx, dy),
             _ => unreachable!(),
         };
-        let _ = sender.unbounded_send(Action::Mouse(MouseEvent {position: Some((x, y)), state}));
+        let _ = sender.unbounded_send(Action::mouse(MouseEvent {position: Some((x, y)), state}, false));
     }
 }
 impl Drop for NativeText {

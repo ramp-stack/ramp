@@ -7,6 +7,7 @@ use objc2_app_kit::{
     NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSKernAttributeName,
     NSLineBreakMode, NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSSelectionGranularity,
     NSTextAlignment, NSTextDelegate, NSTextInputClient, NSTextView, NSTextViewDelegate, NSView,
+    NSImage, NSPasteboard, NSValidatedUserInterfaceItem,
 };
 use objc2_core_foundation::{CFData, CFRetained};
 use objc2_core_text::{CTFont, CTFontManagerCreateFontDescriptorFromData};
@@ -258,6 +259,15 @@ define_class!(
         }
     }
     impl TextView {
+        #[unsafe(method(validateUserInterfaceItem:))]
+        fn validate_user_interface_item(&self, item: &ProtocolObject<dyn NSValidatedUserInterfaceItem>) -> bool {
+            if item.action() == Some(objc2::sel!(paste:)) && self.can_paste_photo() {true}
+            else {unsafe {msg_send![super(self), validateUserInterfaceItem: item]}}
+        }
+
+        #[unsafe(method(paste:))]
+        fn paste(&self, sender: Option<&AnyObject>) {self.paste_content(sender);}
+
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
             if self.editing_shortcut(event) {return}
@@ -383,7 +393,7 @@ impl TextView {
         let parent = &self.ivars().parent;
         let point = parent.convertPoint_fromView(event.locationInWindow(), None);
         let y = if parent.isFlipped() {point.y} else {parent.bounds().size.height - point.y};
-        self.send(Action::Mouse(MouseEvent {position: Some((point.x as f32, y as f32)), state}));
+        self.send(Action::mouse(MouseEvent {position: Some((point.x as f32, y as f32)), state}, false));
     }
 
     fn range_at(&self, event: &NSEvent) -> NSRange {
@@ -407,7 +417,7 @@ impl TextView {
             match characters.as_deref() {
                 Some("c") => self.copy(None), Some("a") => self.selectAll(None),
                 Some("x") if self.isEditable() => self.cut(None),
-                Some("v") if self.isEditable() => self.pasteAsPlainText(None),
+                Some("v") if self.isEditable() => self.paste_content(None),
                 Some("z" | "Z") if self.isEditable() => {
                     let undo = &self.ivars().undo;
                     if event.modifierFlags().contains(NSEventModifierFlags::Shift) {undo.redo();}
@@ -422,6 +432,20 @@ impl TextView {
     fn is_first_responder(&self) -> bool {
         self.window().and_then(|window| window.firstResponder())
             .is_some_and(|responder| std::ptr::eq(Retained::as_ptr(&responder).cast::<Self>(), self))
+    }
+
+    fn can_paste_photo(&self) -> bool {
+        self.isEditable() && !self.ivars().updating.get()
+            && NSPasteboard::generalPasteboard().availableTypeFromArray(&NSImage::imageTypes()).is_some()
+    }
+
+    fn paste_content(&self, sender: Option<&AnyObject>) {
+        if self.can_paste_photo() || (self.isEditable() && !self.ivars().updating.get()
+            && NSPasteboard::generalPasteboard().stringForType(unsafe {objc2_app_kit::NSPasteboardTypeString})
+                .is_some_and(|text| Action::is_paste_link(&text.to_string()))) {
+            self.selection();
+            self.send(Action::paste());
+        } else {unsafe {self.pasteAsPlainText(sender);}}
     }
 
     fn byte_offset(text: &str, utf16: usize) -> usize {

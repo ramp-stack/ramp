@@ -2,7 +2,7 @@ use futures::channel::mpsc::UnboundedSender;
 use maverick_os::Window;
 use objc2::{define_class, msg_send, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2_core_foundation::{CGAffineTransform, CFData, CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGDataProvider, CGFont, CGRectContainsPoint};
 use objc2_core_text::CTFont;
@@ -14,10 +14,10 @@ use objc2_ui_kit::{
     NSParagraphStyleAttributeName, NSLineBreakMode, NSMutableParagraphStyle, NSTextAlignment,
     NSWritingDirection, NSTextContainer, UIColor, UIEdgeInsets, UIEvent, UIFont,
     UIEditMenuConfiguration, UIEditMenuInteraction, UIGestureRecognizer, UIGestureRecognizerDelegate,
-    UIGestureRecognizerState, UILongPressGestureRecognizer, UIMenuAutoFill, UIMenuBuilder,
+    UIGestureRecognizerState, UILongPressGestureRecognizer, UITapGestureRecognizer, UIMenuAutoFill, UIMenuBuilder,
     UIScrollViewContentInsetAdjustmentBehavior, UIScrollViewDelegate, UITextAutocorrectionType,
     UITextInput, UITextInteraction, UITextRange, UITextSelectionDisplayInteraction, UITextSelectionRect,
-    UITextSpellCheckingType, UITextView, UITextViewDelegate, UITouch, UIView,
+    UITextSpellCheckingType, UITextView, UITextViewDelegate, UITouch, UIView, UIPasteboard,
 };
 use prism::drawable::{Instruction, Item};
 use prism::drawable::text::{Align, Text};
@@ -209,6 +209,13 @@ define_class!(
     }
 
     impl TextView {
+        #[unsafe(method(canPerformAction:withSender:))]
+        fn can_perform_action(&self, action: Sel, sender: Option<&AnyObject>) -> bool {
+            // Inspect types, not image contents, while UIKit builds the menu.
+            if action == objc2::sel!(paste:) && self.can_paste_photo() {true}
+            else {unsafe {msg_send![super(self), canPerformAction: action, withSender: sender]}}
+        }
+
         #[unsafe(method(buildMenuWithBuilder:))]
         fn build_menu(&self, builder: &ProtocolObject<dyn UIMenuBuilder>) {
             let _: () = unsafe {msg_send![super(self), buildMenuWithBuilder: builder]};
@@ -329,6 +336,12 @@ define_class!(
 
         #[unsafe(method(paste:))]
         fn paste(&self, sender: Option<&AnyObject>) {
+            if self.can_paste_photo() || (self.ready() && self.isEditable()
+                && unsafe {UIPasteboard::generalPasteboard().string()}.is_some_and(|text| Action::is_paste_link(&text.to_string()))) {
+                self.send_selection();
+                let _ = self.ivars().sender.unbounded_send(Action::paste());
+                return;
+            }
             self.ivars().native_action.set(true);
             self.ivars().applying.set(true);
             let _: () = unsafe {msg_send![super(self), paste: sender]};
@@ -339,13 +352,13 @@ define_class!(
 
         #[unsafe(method(touchesBegan:withEvent:))]
         fn touches_began(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
+            self.allow_tap_delivery();
             let point = touches.anyObject().map(|touch| touch.locationInView(Some(self)));
             let handle = point.is_some_and(|point| self.selection_handle(point));
             self.ivars().touch.set(None);
             if !handle && let Some(position) = self.position(touches) {
                 self.ivars().touch.set(Some(position));
                 self.send_mouse(position, MouseState::Pressed(MouseButton::Left));
-                self.send_mouse(position, MouseState::Released(MouseButton::Left));
                 if !self.isEditable() && let Some(point) = point
                     && let Some(range) = self.blank_line(point) {
                     self.becomeFirstResponder();
@@ -369,19 +382,30 @@ define_class!(
 
         #[unsafe(method(touchesEnded:withEvent:))]
         fn touches_ended(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
-            self.ivars().touch.set(None);
+            if let Some(previous) = self.ivars().touch.take() {
+                self.send_mouse(self.position(touches).unwrap_or(previous), MouseState::Released(MouseButton::Left));
+            }
             let _: () = unsafe {msg_send![super(self), touchesEnded: touches, withEvent: event]};
         }
 
         #[unsafe(method(touchesCancelled:withEvent:))]
         fn touches_cancelled(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
-            self.ivars().touch.set(None);
+            if self.ivars().touch.take().is_some() && self.ready() {
+                // Cancellation must end the gesture without committing a tap.
+                let _ = self.ivars().sender.unbounded_send(Action::mouse(MouseEvent {
+                    position: None, state: MouseState::Released(MouseButton::Left),
+                }, true));
+            }
             let _: () = unsafe {msg_send![super(self), touchesCancelled: touches, withEvent: event]};
         }
     }
 );
 
 impl TextView {
+    fn can_paste_photo(&self) -> bool {
+        self.ready() && self.isEditable() && unsafe {UIPasteboard::generalPasteboard().hasImages()}
+    }
+
     fn new(parent: &UIView, text: &Text, sender: UnboundedSender<Action>, sequence: Rc<Cell<u64>>) -> Retained<Self> {
         let mtm = MainThreadMarker::new().unwrap();
         let container = ContainerView::new(mtm);
@@ -434,7 +458,27 @@ impl TextView {
             }
         }
         view.addGestureRecognizer(&press);
+        view.allow_tap_delivery();
         view
+    }
+
+    fn allow_tap_delivery(&self) {
+        // Native text still handles selection, but its tap recognizers must not
+        // delay or cancel the touch-up that the app needs to complete a tap.
+        // UIKit can install recognizers lazily when the text becomes active.
+        let mut gestures: Vec<_> = self.gestureRecognizers().into_iter().flat_map(|items| items.into_iter()).collect();
+        for interaction in self.interactions() {
+            if let Ok(interaction) = interaction.downcast::<UITextInteraction>() {
+                gestures.extend(interaction.gesturesForFailureRequirements());
+            }
+        }
+        for gesture in gestures {
+            if gesture.downcast_ref::<UITapGestureRecognizer>().is_some() {
+                gesture.setCancelsTouchesInView(false);
+                gesture.setDelaysTouchesBegan(false);
+                gesture.setDelaysTouchesEnded(false);
+            }
+        }
     }
 
     fn synchronize(&self, text: &Text, fonts: &mut HashMap<usize, CFRetained<CGFont>>, revision: u64) {
@@ -667,9 +711,9 @@ impl TextView {
 
     fn send_mouse(&self, position: (f32, f32), state: MouseState) {
         if !self.ready() {return}
-        let _ = self.ivars().sender.unbounded_send(Action::Mouse(MouseEvent {
+        let _ = self.ivars().sender.unbounded_send(Action::mouse(MouseEvent {
             position: Some(position), state,
-        }));
+        }, true));
     }
 
     fn utf8(text: &str, offset: usize) -> usize {

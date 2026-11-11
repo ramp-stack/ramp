@@ -29,11 +29,18 @@ impl traits::Hardware for Hardware {
     fn share(&self, data: &Data) {self.0.share(&Self::to_maverick(data))}
     fn set_clipboard(&self, data: &Data) {self.0.set_clipboard(&Self::to_maverick(data))}
     fn get_clipboard(&self) -> Option<Data> {self.0.get_clipboard().map(Self::from_maverick)}
+    fn set_clipboard_with_format(&self, data: &Data, format: &str, bytes: &[u8]) {
+        self.0.set_clipboard_with_format(&Self::to_maverick(data), format, bytes)
+    }
+    fn clipboard_format(&self, format: &str) -> Option<Vec<u8>> {self.0.clipboard_format(format)}
     fn set_cache(&self, key: &str, data: &Data) -> Result<(), String> {
         self.0.set_cache(key, &Self::to_maverick(data))
     }
     fn get_cache(&self, key: &str) -> Option<Data> {self.0.get_cache(key).map(Self::from_maverick)}
     fn trigger_haptic(&self) {self.0.trigger_haptic()}
+    fn listen_app_links(&self, receive: std::rc::Rc<dyn Fn(&str) -> bool>) -> bool {
+        self.0.listen_app_links(receive)
+    }
 }
 impl Hardware {
     fn from_maverick(data: maverick_os::Data) -> Data {

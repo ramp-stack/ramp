@@ -13,13 +13,13 @@ exclude = ["**/.DS_Store", ".idea/**", "/demo/**", "/ios_demo/**", "/.cargo/**"]
 demo = []
 
 [dependencies]
-media = {package = "media2", version = "0.1.1", path = "../media"}
-maverick_os = {version = "5.0.2", path = "../maverick_os"}
-prism = {package = "prism2", version = "3.1.0", path = "../prism"}
-wgpu_prism = {version = "8.0.1", path = "../wgpu_prism", features = ["renderer"]}
-air = {version = "4.0.1", path = "../air"}
-air_notifications = {version = "0.2.2", path = "../air_notifications"}
-air_server = {version = "2.0.1", path = "../air_server"}
+media = {package = "media2", version = "0.1.1"}
+maverick_os = {version = "5.0.2"}
+prism = {package = "prism2", version = "3.1.0"}
+wgpu_prism = {version = "8.0.1", features = ["renderer"]}
+air = {version = "4.0.1"}
+air_notifications = {version = "0.2.2"}
+air_server = {version = "2.0.1"}
 crossfire = "3.1.7"
 futures = "0.3"
 uuid = {version = "1.16.0", features = ["v4"]}
@@ -48,9 +48,6 @@ objc2-app-kit = "0.3.2"
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21.1"
 ndk-context = "0.1.1"
-
-[patch.crates-io]
-air = {path = "../air"}
 
 [[bin]]
 name = "ramp2"
