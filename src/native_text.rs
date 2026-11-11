@@ -109,18 +109,11 @@ impl Momentum {
             > Duration::from_millis(100) {self.samples.pop_front();}
     }
 
-    pub async fn next(&mut self) -> MouseEvent {
-        loop {
-            let Some(updated) = self.updated else {return std::future::pending().await};
-            // Application futures are polled by the UI event loop, outside Tokio.
-            prism::events::Timer::new((updated + Duration::from_millis(16))
-                .saturating_duration_since(Instant::now())).next().await;
-            if let Some(event) = self.advance(Instant::now()) {return event;}
-        }
-    }
+    pub fn animating(&self) -> bool {self.updated.is_some()}
 
-    fn advance(&mut self, now: Instant) -> Option<MouseEvent> {
-        let elapsed = now.saturating_duration_since(self.updated?).as_secs_f32();
+    pub fn advance(&mut self, now: Instant) -> Option<MouseEvent> {
+        let elapsed = now.checked_duration_since(self.updated?)?.as_secs_f32();
+        if elapsed == 0.0 {return None;}
         // Do not jump after a suspended or stalled frame.
         if elapsed > 0.25 {self.stop(); return None;}
         // Match Maverick's exponential touch deceleration, integrating over

@@ -170,16 +170,31 @@ impl<A: prism::Application> maverick_os::Application for Ramp<A> {
     async fn changed(&mut self) {
         futures::select_biased! {
             action = self.receiver.next().fuse() => self.action(action.unwrap()),
-            event = self.native_momentum.next().fuse() => self.prism.on_event(event),
             _ = self.prism.changed().fuse() => {},
         }
         self.drain_native();
     }
+
+    fn frame(&mut self, now: std::time::Instant) -> bool {
+        // A queued touch must stop an older glide before the frame advances it.
+        let changed = self.drain_native();
+        if let Some(event) = self.native_momentum.advance(now) {
+            self.prism.on_event(event);
+            true
+        } else {changed}
+    }
+
+    fn animating(&self) -> bool {self.native_momentum.animating()}
 }
 
 impl<A: prism::Application> Ramp<A> {
-    fn drain_native(&mut self) {
-        while let Ok(action) = self.receiver.try_recv() {self.action(action);}
+    fn drain_native(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(action) = self.receiver.try_recv() {
+            self.action(action);
+            changed = true;
+        }
+        changed
     }
 
     fn action(&mut self, action: Action) {
