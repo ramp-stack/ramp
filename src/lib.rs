@@ -205,14 +205,24 @@ impl<A: prism::Application> Ramp<A> {
                 self.prism.on_event(edit);
                 self.revision = self.revision.max(revision);
             }
-            Action::Selection {id, text, range, revision} => {
-                assert!(text.is_char_boundary(range.start) && text.is_char_boundary(range.end));
-                self.prism.on_event(Selection {id, text, range});
+            Action::Selection {id, text, range, revision, focus, layout} => {
+                if let Some((text, size)) = layout {
+                    self.prism.on_event(Selection::Layout {text, size});
+                } else {
+                    assert!(text.is_char_boundary(range.start) && text.is_char_boundary(range.end));
+                    if let Some(focused) = focus {
+                        self.prism.on_event(Selection::Focus {id, focused});
+                    }
+                    if focus != Some(false) {
+                        self.prism.on_event(Selection::Changed {id, text, range});
+                    }
+                }
                 self.revision = self.revision.max(revision);
             }
             Action::Keyboard(event) => self.prism.on_event(event),
             Action::Mouse {event, touch} => {
                 if let Some(time) = touch {
+                    self.native_touch_owns_scroll = true;
                     self.native_momentum.touch(&event, time);
                 } else if matches!(event.state, event::MouseState::Pressed(_) | event::MouseState::Scroll(..)) {
                     self.native_momentum.stop();

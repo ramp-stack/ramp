@@ -26,19 +26,23 @@
 - Place trait implementations directly below the implemented trait's definition. For a blanket implementation of one trait for any type implementing another trait, place it below the bound trait instead; for example, place `impl<T: Source> Target for T` directly below `Source`.
 - Order methods in each trait implementation to match their order in the trait definition.
 - Never write free-standing functions. Put behavior and constructors in associated methods or trait implementations on their owning types.
+- Use the concrete type's name for associated function calls and enum variants instead of `Self::...`.
 - Treat extra parameters, types, helpers, shared pointers, and abstractions as costly. Prefer direct methods.
 - Before creating a new file or introducing a new structure, ask an explicit question and receive approval. Explain its purpose and effect on the interface so additions remain understandable; general task approval alone does not approve these additions.
 - Reuse existing library adapters instead of duplicating them in helper structures; keep cohesive state directly in its owner when possible.
 - Simplify APIs with long argument lists. When many values travel together, model the state they represent instead of passing them separately; discuss exceptional cases before retaining a long parameter list.
 - Design data structures and API inputs to represent only supported, necessary possibilities; remove optional state when absence no longer has a purpose.
 - Use enums for finite choices instead of strings or other broad input types with unsupported values. Prefer compile-time validation and exhaustive handling whenever the type system can express the constraint.
+- Keep enum variants to distinct representations. Express presets through constructor functions when existing variants can represent them.
 - Keep configuration specific to an enum variant in that variant, rather than accepting separate parameters that other variants ignore.
 - Extract a helper only when it is reused and names a problem of its own; prefer methods.
 - Do not split one operation into wrapper types or a sequence of one-step setup methods.
 - Prefer direct constructor parameters over traits added only to normalize constructor signatures.
+- Supply initial settings and callbacks during construction; use mutation methods for runtime changes, not post-construction setup.
 - Interfaces that only operate on global state should be stateless and should not return an instance or handle.
 - Group cohesive behavior in its owning module; reassess boundaries after simplification and consolidate small related modules.
 - Keep closely related implementations in the same file. Introduce submodules only for substantially different responsibilities or a clearly more compact organization.
+- Aim for 50–500 lines per source file. Small module-only entry points are an exception when merging would mix unrelated responsibilities.
 - Remove empty source directories left behind when moving or consolidating modules.
 - Prefer module-named Rust files such as `host.rs` with children in `host/`; do not use `host/mod.rs` or other `mod.rs` files.
 - Declare authored Rust source with `mod`; do not splice source files into another module with `include!`.

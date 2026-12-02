@@ -13,6 +13,9 @@ impl traits::Hardware for Hardware {
     fn keyboard(&self) -> prism::hardware::Keyboard {
         prism::hardware::Keyboard::new(Keyboard(self.0.keyboard()))
     }
+    fn model_loader(&self) -> Option<prism::hardware::ModelLoader> {
+        self.0.model_loader().map(|loader| prism::hardware::ModelLoader::new(ModelLoader(loader)))
+    }
     fn player(&self, player: media::Player) -> Result<prism::hardware::Player, String> {
         Player::new(player).map(prism::hardware::Player::new)
     }
@@ -40,6 +43,20 @@ impl traits::Hardware for Hardware {
     fn trigger_haptic(&self) {self.0.trigger_haptic()}
     fn listen_app_links(&self, receive: std::rc::Rc<dyn Fn(&str) -> bool>) -> bool {
         self.0.listen_app_links(receive)
+    }
+}
+
+struct ModelLoader(maverick_os::ModelLoader);
+impl traits::ModelLoader for ModelLoader {
+    fn load(&self, source: &str, files: Vec<(String, std::sync::Arc<[u8]>)>) -> Result<prism::hardware::Model, String> {
+        self.0.load(source, files).map(|model| prism::hardware::Model::new(Model(model)))
+    }
+}
+
+struct Model(maverick_os::Model);
+impl traits::Model for Model {
+    fn predict(&self, input: &str, shape: &[usize], values: &[f32], output: &str) -> Result<Vec<f32>, String> {
+        self.0.predict(input, shape, values, output)
     }
 }
 impl Hardware {

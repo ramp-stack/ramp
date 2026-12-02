@@ -46,14 +46,14 @@ impl NativeText {
         }
     }
 
-    pub fn update(&mut self, instructions: &[Instruction], revision: u64) {
+    pub fn update(&mut self, instructions: Vec<Instruction>, revision: u64) -> Vec<Instruction> {
         let mtm = MainThreadMarker::new().unwrap();
         let mut seen = HashSet::new();
         let mut visible = HashSet::new();
         let focused = instructions.iter().find_map(|instruction| match &instruction.item {
             Item::Text(text) if text.focused => Some(text.id), _ => None,
         });
-        for instruction in instructions {
+        for instruction in &instructions {
             let Item::Text(text) = &instruction.item else {continue};
             if !seen.insert(text.id) {continue}
             let (width, height) = text.size();
@@ -196,19 +196,21 @@ impl NativeText {
             view.ivars().updating.set(false);
         }
         self.views.retain(|id, (clip, view)| {
-            if seen.contains(id) {
-                clip.setHidden(!visible.contains(id));
-                return true;
-            }
             let editing = view.ivars().text.borrow().as_ref().is_some_and(|text| text.focused);
-            if focused.is_none_or(|focused| focused == *id) && editing {
-                clip.setHidden(true);
+            if seen.contains(id) || focused.is_none_or(|focused| focused == *id) && editing {
+                let hidden = !visible.contains(id);
+                // Hiding the clip clears AppKit's responder, so return keys to the app first.
+                if hidden && view.is_first_responder() {
+                    view.window().unwrap().makeFirstResponder(Some(&self.parent));
+                }
+                clip.setHidden(hidden);
                 return true;
             }
             view.detach();
             clip.removeFromSuperview();
             false
         });
+        instructions
     }
 }
 impl Drop for NativeText {
@@ -386,7 +388,7 @@ impl TextView {
         let selected = self.selectedRange();
         let range = Self::byte_offset(&text, selected.location)
             ..Self::byte_offset(&text, selected.location + selected.length);
-        self.send(Action::Selection {id, text, range, revision: self.revision()});
+        self.send(Action::Selection {id, text, range, revision: self.revision(), focus: None, layout: None});
     }
 
     fn mouse(&self, event: &NSEvent, state: MouseState) {

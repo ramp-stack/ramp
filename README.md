@@ -24,9 +24,14 @@ cargo run --features demo
 
 ## Native text
 
-RAMP mirrors Prism text in transparent native controls on iOS, Android, and macOS.
+RAMP mirrors Prism text in native controls on iOS, Android, and macOS.
 Drawing instructions supply identity, text, font, focus, position, and clipping on every frame.
-Prism continues to render the text; native controls provide selection and clipboard menus.
+On iOS, UIKit renders editable text and owns its cursor, selection, magnifier, and overflow
+scrolling. Native measurements return to Prism so inputs still grow to their available height.
+An editor's viewport is separate from ancestor clipping; clipping never changes its line wrapping.
+Native focus uses an ID-targeted event, and cursor gestures are not replayed as app clicks or
+scrolls. A native scroll gesture in a field without overflow can scroll its surrounding page.
+Read-only iOS text and other platforms retain transparent native mirrors over Prism's glyphs.
 Other desktop targets currently leave text interaction entirely to Prism.
 On iOS, tapping an empty line in read-only text selects its newline. Holding and releasing keeps
 that selection and opens the native copy menu. Word selection and selection handles remain native.
@@ -36,8 +41,8 @@ latest drawing position. Editable mirrors continue reconciling native edits on e
 
 Ordinary typing follows Prism's keyboard events. Native selection is converted to UTF-8
 offsets, and clipboard edits return through RAMP's private, ID-targeted `SetText` event.
-Pelican text editors observe those edits and emit their normal change events. Native
-callbacks are processed by input handling or `changed()`, never by `draw()`.
+Pelican text editors observe those edits and emit their normal change events. Native callbacks
+queue owned events; the application drains them before producing a matching drawing snapshot.
 
 ## AIR state
 

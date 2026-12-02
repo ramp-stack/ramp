@@ -1,5 +1,5 @@
 //! Native text mirrors follow Prism's drawing snapshots. Native callbacks queue owned actions;
-//! Prism remains the text owner and renders the glyphs. Editing and selection UI are native.
+//! Prism owns the text. iOS renders editable glyphs, selection and scrolling together in UIKit.
 
 use prism::Context;
 use prism::drawable::Text;
@@ -30,7 +30,10 @@ pub use desktop::NativeText;
 
 pub enum Action {
     SetText {edit: SetText, revision: u64},
-    Selection {id: Uuid, text: String, range: Range<usize>, revision: u64},
+    Selection {
+        id: Uuid, text: String, range: Range<usize>, revision: u64, focus: Option<bool>,
+        layout: Option<(prism::drawable::text::Text, (f32, f32))>,
+    },
     Keyboard(KeyboardEvent),
     Mouse {event: MouseEvent, touch: Option<Instant>},
 }
@@ -74,7 +77,7 @@ impl Momentum {
     pub fn touch(&mut self, event: &MouseEvent, time: Instant) {
         let Some(position) = event.position else {self.stop(); return};
         match event.state {
-            MouseState::Pressed(MouseButton::Left) => {
+            MouseState::Pressed(MouseButton::Left) | MouseState::ScrollStarted => {
                 self.stop();
                 self.origin = position;
                 self.sample(position, time);
@@ -83,7 +86,7 @@ impl Momentum {
                 self.dragged |= (position.0 - self.origin.0).hypot(position.1 - self.origin.1) > 8.0;
                 self.sample(position, time);
             }
-            MouseState::Released(MouseButton::Left) if !self.samples.is_empty() => {
+            MouseState::Released(MouseButton::Left) | MouseState::ScrollEnded if !self.samples.is_empty() => {
                 self.sample(position, time);
                 let (first_time, first) = self.samples.front().copied().unwrap();
                 let elapsed = time.saturating_duration_since(first_time).as_secs_f32();
@@ -143,10 +146,10 @@ impl Event for SetText {
 }
 
 #[derive(Clone, Debug)]
-pub struct Selection {
-    pub id: Uuid,
-    pub text: String,
-    pub range: Range<usize>,
+pub enum Selection {
+    Changed {id: Uuid, text: String, range: Range<usize>},
+    Focus {id: Uuid, focused: bool},
+    Layout {text: prism::drawable::text::Text, size: (f32, f32)},
 }
 impl Event for Selection {
     fn pass(&self, _ctx: &mut Context, children: &mut [ChildEvent<'_, Self>]) {
@@ -188,10 +191,21 @@ impl OnEvent<SetText> for Text {
 #[on_event]
 impl OnEvent<Selection> for Text {
     fn on(&mut self, _ctx: &mut Context, event: Selection) -> Vec<Box<dyn DynEvent>> {
-        if self.id != event.id {return vec![Box::new(event)]}
-        if self.spans.iter().flat_map(|span| span.text.chars()).eq(event.text.chars()) {
-            self.cursor = Some(event.range.end);
-            self.anchor = (event.range.start != event.range.end).then_some(event.range.start);
+        match event {
+            Selection::Changed {id, text, range} if self.id == id => {
+                if self.spans.iter().flat_map(|span| span.text.chars()).eq(text.chars()) {
+                    self.cursor = Some(range.end);
+                    self.anchor = (range.start != range.end).then_some(range.start);
+                }
+            }
+            Selection::Focus {id, focused} if self.id == id => {self.focused = focused;}
+            Selection::Layout {text, size} if self.id == text.id => {
+                if self.spans == text.spans && self.width == text.width
+                    && self.align == text.align && self.max_lines == text.max_lines {
+                    self.set_native_size(size);
+                }
+            }
+            event => return vec![Box::new(event)],
         }
         vec![]
     }

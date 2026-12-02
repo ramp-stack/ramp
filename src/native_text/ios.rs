@@ -7,14 +7,15 @@ use objc2_core_foundation::{CGAffineTransform, CFData, CFRetained, CGPoint, CGRe
 use objc2_core_graphics::{CGDataProvider, CGFont, CGRectContainsPoint};
 use objc2_core_text::CTFont;
 use objc2_foundation::{
-    NSArray, NSMutableAttributedString, NSNumber, NSObjectProtocol, NSRange, NSSet, NSString,
+    NSArray, NSDictionary, NSMutableAttributedString, NSNumber, NSObjectProtocol, NSRange, NSSet, NSString,
 };
 use objc2_ui_kit::{
     NSFontAttributeName, NSForegroundColorAttributeName, NSKernAttributeName,
     NSParagraphStyleAttributeName, NSLineBreakMode, NSMutableParagraphStyle, NSTextAlignment,
     NSWritingDirection, NSTextContainer, UIColor, UIEdgeInsets, UIEvent, UIFont,
     UIEditMenuConfiguration, UIEditMenuInteraction, UIGestureRecognizer, UIGestureRecognizerDelegate,
-    UIGestureRecognizerState, UILongPressGestureRecognizer, UITapGestureRecognizer, UIMenuAutoFill, UIMenuBuilder,
+    UIGestureRecognizerState, UILongPressGestureRecognizer, UIPanGestureRecognizer, UITapGestureRecognizer,
+    UIMenuAutoFill, UIMenuBuilder,
     UIScrollViewContentInsetAdjustmentBehavior, UIScrollViewDelegate, UITextAutocorrectionType,
     UITextInput, UITextInteraction, UITextRange, UITextSelectionDisplayInteraction, UITextSelectionRect,
     UITextSpellCheckingType, UITextView, UITextViewDelegate, UITouch, UIView, UIPasteboard,
@@ -25,10 +26,11 @@ use prism::events::{Key, KeyboardEvent, KeyboardState, Modifiers, MouseButton, M
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use uuid::Uuid;
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
+use std::time::Instant;
 
 use super::{Action, SetText};
 
@@ -52,15 +54,31 @@ impl NativeText {
         }
     }
 
-    pub fn update(&mut self, instructions: &[Instruction], revision: u64) {
+    pub fn update(&mut self, mut instructions: Vec<Instruction>, revision: u64) -> Vec<Instruction> {
         let mut seen = HashSet::new();
         let focused = instructions.iter().find_map(|instruction| match &instruction.item {
             Item::Text(text) if text.focused => Some(text.id),
             _ => None,
         });
-        for instruction in instructions {
+        let editing = instructions.iter().find(|instruction| matches!(
+            &instruction.item, Item::Text(text) if text.focused && text.cursor.is_some()
+        ));
+        // Transfer the native responder before disabling or resigning the old
+        // editor. Drawing order stays unchanged; only native reconciliation is
+        // reordered so a field switch never temporarily leaves no active input.
+        for instruction in editing.into_iter().chain(&instructions) {
             let Item::Text(text) = &instruction.item else {continue};
             if !seen.insert(text.id) {continue}
+            // An older frame must not move, hide or replace an editor whose
+            // native focus/selection update the app has not consumed yet.
+            if self.views.get(&text.id).is_some_and(|view| view.ivars().revision.get() > revision) {
+                continue;
+            }
+            if let Some(view) = self.views.get(&text.id)
+                && view.isEditable() != text.cursor.is_some()
+            {
+                self.views.remove(&text.id).unwrap().detach();
+            }
             let view = self.views.entry(text.id).or_insert_with(|| {
                 TextView::new(&self.parent, text, self.sender.clone(), self.sequence.clone())
             });
@@ -70,10 +88,53 @@ impl NativeText {
             let size = text.size();
             let text_width = text.width.unwrap_or(size.0).max(1.0);
             let text_height = size.1.max(1.0);
+            if let Some(cursor) = text.cursor {
+                let (vx, vy, vw, vh) = text.viewport.unwrap_or((0.0, 0.0, text_width, text_height));
+                let origin = (instruction.offset.0 + vx, instruction.offset.1 + vy);
+                let left = x.max(origin.0);
+                let top = y.max(origin.1);
+                let right = (x + width).min(origin.0 + vw);
+                let bottom = (y + height).min(origin.1 + vh);
+                // Keep the editor viewport fixed; ancestor clipping must not reflow its text.
+                let bounds = self.parent.bounds();
+                let clip_left = if left <= origin.0 {bounds.min().x} else {left as f64};
+                let clip_top = if top <= origin.1 {bounds.min().y} else {top as f64};
+                let clip_right = if right >= origin.0 + vw {bounds.max().x} else {right as f64};
+                let clip_bottom = if bottom >= origin.1 + vh {bounds.max().y} else {bottom as f64};
+                container.setFrame(CGRect::new(
+                    CGPoint::new(clip_left, clip_top),
+                    CGSize::new((clip_right - clip_left).max(0.0), (clip_bottom - clip_top).max(0.0)),
+                ));
+                container.ivars().set(CGRect::new(
+                    CGPoint::new(left as f64 - clip_left, top as f64 - clip_top),
+                    CGSize::new((right - left).max(0.0) as f64, (bottom - top).max(0.0) as f64),
+                ));
+                container.setHidden(right <= left || bottom <= top);
+                let frame = CGRect::new(
+                    CGPoint::new(origin.0 as f64 - clip_left, origin.1 as f64 - clip_top),
+                    CGSize::new(vw.max(1.0) as f64, vh.max(1.0) as f64),
+                );
+                if view.frame() != frame {view.setFrame(frame);}
+                view.ivars().selection_width.set(vw as f64);
+                view.synchronize(text, &mut self.fonts, revision);
+                if view.ivars().revision.get() <= revision
+                    && text.native_size().is_none_or(|size| size.0 != vw)
+                {
+                    let measured = view.sizeThatFits(CGSize::new(vw.max(1.0) as f64, f64::MAX));
+                    let measured = (vw, measured.height as f32);
+                    if text.native_size() != Some(measured) {
+                        let anchor = text.anchor.unwrap_or(cursor);
+                        let _ = self.sender.unbounded_send(Action::Selection {
+                            id: text.id, text: text.spans.iter().map(|span| span.text.as_str()).collect(),
+                            range: cursor.min(anchor)..cursor.max(anchor), revision, focus: None,
+                            layout: Some((text.clone(), measured)),
+                        });
+                    }
+                }
+                continue;
+            }
             // Selected newlines must fit compact labels without changing native text wrapping.
-            view.ivars().selection_width.set(if text.cursor.is_some() {
-                text_width as f64
-            } else {size.0 as f64});
+            view.ivars().selection_width.set(size.0 as f64);
             let left = x.max(instruction.offset.0);
             let top = y.max(instruction.offset.1);
             let width = (x + width).min(instruction.offset.0 + text_width) - left;
@@ -107,6 +168,9 @@ impl NativeText {
         }
         self.views.retain(|id, view| {
             if seen.contains(id) {return true}
+            // A stale clipped frame can omit the newly focused editor entirely.
+            // Reconsider removal once its pending native update is acknowledged.
+            if view.ivars().revision.get() > revision {return true}
             if view.ivars().snapshot.borrow().as_ref().is_some_and(|text| text.focused)
                 && focused.is_none() && view.isFirstResponder() {
                 view.superview().unwrap().setHidden(true);
@@ -115,6 +179,9 @@ impl NativeText {
             view.detach();
             false
         });
+        instructions.retain(|instruction| !matches!(&instruction.item, Item::Text(text)
+            if self.views.get(&text.id).is_some_and(|view| view.isEditable())));
+        instructions
     }
 }
 impl Drop for NativeText {
@@ -175,6 +242,7 @@ struct TextState {
     composing: Cell<bool>,
     native_action: Cell<bool>,
     touch: Cell<Option<(f32, f32)>>,
+    blank_press: OnceCell<Retained<UILongPressGestureRecognizer>>,
 }
 
 define_class!(
@@ -187,28 +255,80 @@ define_class!(
     unsafe impl UIScrollViewDelegate for TextView {}
     unsafe impl UIGestureRecognizerDelegate for TextView {
         #[unsafe(method(gestureRecognizer:shouldReceiveTouch:))]
-        fn receive_blank_touch(&self, _gesture: &UIGestureRecognizer, touch: &UITouch) -> bool {
+        fn receive_touch(&self, gesture: &UIGestureRecognizer, touch: &UITouch) -> bool {
+            // UIKit's own scrolling and selection gestures use this delegate too.
+            if self.ivars().blank_press.get().is_none_or(|press| {
+                !std::ptr::eq(Retained::as_ptr(press).cast::<UIGestureRecognizer>(), gesture)
+            }) {
+                return unsafe {msg_send![super(self), gestureRecognizer: gesture, shouldReceiveTouch: touch]};
+            }
             let point = touch.locationInView(Some(self));
             self.ready() && !self.isEditable()
                 && !self.selection_handle(point) && self.blank_line(point).is_some()
         }
     }
     unsafe impl UITextViewDelegate for TextView {
+        #[unsafe(method(textViewShouldBeginEditing:))]
+        fn should_begin_editing(&self, _view: &UITextView) -> bool {
+            self.ivars().active.get() && self.isEditable()
+        }
+
         #[unsafe(method(textViewDidChange:))]
         fn changed(&self, _view: &UITextView) {self.send_text();}
 
         #[unsafe(method(textViewDidChangeSelection:))]
         fn selection_changed(&self, _view: &UITextView) {
-            if self.ready() && self.markedTextRange().is_none() {self.send_selection();}
+            if self.ready() && self.markedTextRange().is_none() {self.send_selection(None);}
         }
 
         #[unsafe(method(textViewDidBeginEditing:))]
         fn began_editing(&self, _view: &UITextView) {
-            if self.ready() {self.send_selection();}
+            if self.ready() {self.send_selection(Some(true));}
+        }
+
+        #[unsafe(method(textViewDidEndEditing:))]
+        fn ended_editing(&self, _view: &UITextView) {
+            if self.ready() {self.send_selection(Some(false));}
         }
     }
 
     impl TextView {
+        #[unsafe(method(editorPan:))]
+        fn editor_pan(&self, gesture: &UIPanGestureRecognizer) {
+            if !self.ready() || !self.isEditable() {return;}
+            let Some(parent) = self.superview().and_then(|container| container.superview()) else {return};
+            let point = gesture.locationInView(Some(&parent));
+            let position = (point.x as f32, point.y as f32);
+            match gesture.state() {
+                UIGestureRecognizerState::Began => {
+                    // UIKit has chosen a scroll rather than text selection. Only a
+                    // field without overflow passes that scroll to the surrounding page.
+                    if self.contentSize().height > self.bounds().size.height + 0.5 {return;}
+                    let translation = gesture.translationInView(Some(&parent));
+                    let origin = (position.0 - translation.x as f32, position.1 - translation.y as f32);
+                    self.ivars().touch.set(Some(position));
+                    self.send_pan(Some(origin), MouseState::ScrollStarted);
+                    self.send_pan(Some(position), MouseState::Scroll(origin.0 - position.0, origin.1 - position.1));
+                }
+                UIGestureRecognizerState::Changed => {
+                    if let Some(previous) = self.ivars().touch.get() {
+                        self.ivars().touch.set(Some(position));
+                        self.send_pan(Some(position), MouseState::Scroll(previous.0 - position.0, previous.1 - position.1));
+                    }
+                }
+                UIGestureRecognizerState::Ended => {
+                    if self.ivars().touch.take().is_some() {
+                        self.send_pan(Some(position), MouseState::ScrollEnded);
+                    }
+                }
+                UIGestureRecognizerState::Cancelled | UIGestureRecognizerState::Failed
+                    if self.ivars().touch.take().is_some() => {
+                        self.send_pan(None, MouseState::ScrollEnded);
+                    }
+                _ => {}
+            }
+        }
+
         #[unsafe(method(canPerformAction:withSender:))]
         fn can_perform_action(&self, action: Sel, sender: Option<&AnyObject>) -> bool {
             // Inspect types, not image contents, while UIKit builds the menu.
@@ -283,7 +403,7 @@ define_class!(
                 "\n" | "\r" | "\r\n" => Some(Key::Enter), "\t" => Some(Key::Tab), _ => None,
             };
             if !composing && let Some(command) = command {
-                self.send_selection();
+                self.send_selection(None);
                 self.send_key(command);
                 return
             }
@@ -338,7 +458,7 @@ define_class!(
         fn paste(&self, sender: Option<&AnyObject>) {
             if self.can_paste_photo() || (self.ready() && self.isEditable()
                 && unsafe {UIPasteboard::generalPasteboard().string()}.is_some_and(|text| Action::is_paste_link(&text.to_string()))) {
-                self.send_selection();
+                self.send_selection(None);
                 let _ = self.ivars().sender.unbounded_send(Action::paste());
                 return;
             }
@@ -352,6 +472,14 @@ define_class!(
 
         #[unsafe(method(touchesBegan:withEvent:))]
         fn touches_began(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
+            if self.isEditable() {
+                self.ivars().touch.set(None);
+                let _ = self.ivars().sender.unbounded_send(Action::mouse(MouseEvent {
+                    position: None, state: MouseState::Released(MouseButton::Left),
+                }, true));
+                let _: () = unsafe {msg_send![super(self), touchesBegan: touches, withEvent: event]};
+                return;
+            }
             self.allow_tap_delivery();
             let point = touches.anyObject().map(|touch| touch.locationInView(Some(self)));
             let handle = point.is_some_and(|point| self.selection_handle(point));
@@ -370,7 +498,7 @@ define_class!(
 
         #[unsafe(method(touchesMoved:withEvent:))]
         fn touches_moved(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
-            if let Some(position) = self.position(touches)
+            if !self.isEditable() && let Some(position) = self.position(touches)
                 && let Some(previous) = self.ivars().touch.get() {
                 self.ivars().touch.set(Some(position));
                 self.send_mouse(position, MouseState::Scroll(
@@ -382,7 +510,7 @@ define_class!(
 
         #[unsafe(method(touchesEnded:withEvent:))]
         fn touches_ended(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
-            if let Some(previous) = self.ivars().touch.take() {
+            if !self.isEditable() && let Some(previous) = self.ivars().touch.take() {
                 self.send_mouse(self.position(touches).unwrap_or(previous), MouseState::Released(MouseButton::Left));
             }
             let _: () = unsafe {msg_send![super(self), touchesEnded: touches, withEvent: event]};
@@ -390,7 +518,7 @@ define_class!(
 
         #[unsafe(method(touchesCancelled:withEvent:))]
         fn touches_cancelled(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
-            if self.ivars().touch.take().is_some() && self.ready() {
+            if !self.isEditable() && self.ivars().touch.take().is_some() && self.ready() {
                 // Cancellation must end the gesture without committing a tap.
                 let _ = self.ivars().sender.unbounded_send(Action::mouse(MouseEvent {
                     position: None, state: MouseState::Released(MouseButton::Left),
@@ -416,7 +544,7 @@ impl TextView {
             id: text.id, sequence, revision: Cell::new(0), snapshot: RefCell::new(None),
             selection_width: Cell::new(0.0), sender,
             active: Cell::new(true), applying: Cell::new(false), composing: Cell::new(false),
-            native_action: Cell::new(false), touch: Cell::new(None),
+            native_action: Cell::new(false), touch: Cell::new(None), blank_press: OnceCell::new(),
         });
         let view: Retained<Self> = unsafe {
             msg_send![super(view), initWithFrame: CGRect::ZERO, textContainer: None::<&NSTextContainer>]
@@ -424,7 +552,7 @@ impl TextView {
         view.setOpaque(false);
         view.setBackgroundColor(Some(&UIColor::clearColor()));
         view.setTextColor(Some(&UIColor::clearColor()));
-        view.setScrollEnabled(false);
+        view.setScrollEnabled(text.cursor.is_some());
         view.setDelaysContentTouches(false);
         view.setShowsVerticalScrollIndicator(false);
         view.setShowsHorizontalScrollIndicator(false);
@@ -435,6 +563,12 @@ impl TextView {
         view.setEditable(text.cursor.is_some());
         unsafe {view.setDelegate(Some(ProtocolObject::from_ref(&*view)));}
         container.addSubview(&view);
+        if text.cursor.is_some() {
+            view.setAlwaysBounceVertical(true);
+            view.setBounces(false);
+            unsafe {view.panGestureRecognizer().addTarget_action(&view, objc2::sel!(editorPan:));}
+            return view;
+        }
         // UIKit's word-selection press replaces blank-paragraph selections.
         let press = unsafe {
             UILongPressGestureRecognizer::initWithTarget_action(
@@ -458,11 +592,13 @@ impl TextView {
             }
         }
         view.addGestureRecognizer(&press);
+        view.ivars().blank_press.set(press).unwrap();
         view.allow_tap_delivery();
         view
     }
 
     fn allow_tap_delivery(&self) {
+        if self.isEditable() {return;}
         // Native text still handles selection, but its tap recognizers must not
         // delay or cancel the touch-up that the app needs to complete a tap.
         // UIKit can install recognizers lazily when the text becomes active.
@@ -484,7 +620,7 @@ impl TextView {
     fn synchronize(&self, text: &Text, fonts: &mut HashMap<usize, CFRetained<CGFont>>, revision: u64) {
         self.ivars().applying.set(true);
         if self.ivars().revision.get() > revision {
-            self.setContentOffset(CGPoint::ZERO);
+            if !self.isEditable() {self.setContentOffset(CGPoint::ZERO);}
             self.ivars().applying.set(false);
             return
         }
@@ -497,12 +633,17 @@ impl TextView {
             return
         }
         let was_focused = self.ivars().snapshot.borrow().as_ref().is_some_and(|text| text.focused);
+        let mut snapshot = text.clone();
         self.setEditable(text.cursor.is_some());
+        if self.isScrollEnabled() != self.isEditable() {self.setScrollEnabled(self.isEditable());}
         self.textContainer().setMaximumNumberOfLines(text.max_lines.unwrap_or(0) as usize);
         {
             let value: String = text.spans.iter().map(|span| span.text.as_str()).collect();
             let current = self.text().to_string();
             let previous = self.ivars().snapshot.borrow();
+            let selection_changed = previous.as_ref().is_none_or(|previous| {
+                previous.cursor != text.cursor || previous.anchor != text.anchor
+            });
             let attributes_changed = previous.as_ref().is_none_or(|previous| {
                 previous.spans != text.spans || previous.align != text.align
             });
@@ -519,6 +660,7 @@ impl TextView {
                 );
                 let mut start = 0;
                 let mut first_font = None;
+                let mut typing = None;
                 for span in &text.spans {
                     let font = fonts.entry(span.font.file_hash()).or_insert_with(|| {
                         let data = CFData::from_bytes(span.font.bytes());
@@ -542,16 +684,30 @@ impl TextView {
                     });
                     paragraph.setMinimumLineHeight(height as f64);
                     paragraph.setMaximumLineHeight(height as f64);
+                    let color = if text.cursor.is_some() {
+                        UIColor::colorWithRed_green_blue_alpha(
+                            span.color.0 as f64 / 255.0, span.color.1 as f64 / 255.0,
+                            span.color.2 as f64 / 255.0, span.color.3 as f64 / 255.0,
+                        )
+                    } else {UIColor::clearColor()};
+                    let kern = NSNumber::new_f32(span.kerning);
                     let range = NSRange::new(start, span.text.encode_utf16().count());
                     unsafe {
                         attributed.addAttribute_value_range(NSFontAttributeName, font, range);
                         attributed.addAttribute_value_range(
-                            NSForegroundColorAttributeName, &UIColor::clearColor(), range,
+                            NSForegroundColorAttributeName, &color, range,
                         );
                         attributed.addAttribute_value_range(NSParagraphStyleAttributeName, &paragraph, range);
                         attributed.addAttribute_value_range(
-                            NSKernAttributeName, &NSNumber::new_f32(span.kerning), range,
+                            NSKernAttributeName, &kern, range,
                         );
+                        if typing.is_none() {
+                            typing = Some(NSDictionary::<NSString, AnyObject>::from_slices(
+                                &[NSFontAttributeName, NSForegroundColorAttributeName,
+                                    NSParagraphStyleAttributeName, NSKernAttributeName],
+                                &[font.as_ref(), color.as_ref(), paragraph.as_ref(), kern.as_ref()],
+                            ));
+                        }
                     }
                     if first_font.is_none() {first_font = Some(font.retain());}
                     start += range.length;
@@ -560,7 +716,6 @@ impl TextView {
                     if self.markedTextRange().is_some() {self.unmarkText();}
                     self.setFont(first_font.as_deref());
                     self.setAttributedText(Some(&attributed));
-                    self.setTextColor(Some(&UIColor::clearColor()));
                     if let Some(undo) = self.undoManager() {undo.removeAllActions();}
                 } else if attributed.length() == 0 && style_changed {
                     self.setFont(first_font.as_deref());
@@ -596,19 +751,40 @@ impl TextView {
                         }
                     }
                 }
+                if text.cursor.is_some() && self.markedTextRange().is_none() && let Some(typing) = typing {
+                    unsafe {self.setTypingAttributes(&typing);}
+                }
             }
-            if self.markedTextRange().is_none() && let Some(cursor) = text.cursor {
-                let anchor = Self::utf16(&value, text.anchor.unwrap_or(cursor));
-                let cursor = Self::utf16(&value, cursor);
+            // UIKit owns the caret during a tap or selection gesture. An unchanged
+            // app frame must not restore the cursor from before that gesture.
+            if self.markedTextRange().is_none()
+                && (current != value || selection_changed
+                    || (text.focused && !was_focused && !self.isFirstResponder()))
+                && let Some(cursor) = text.cursor
+            {
+                let anchor = TextView::utf16(&value, text.anchor.unwrap_or(cursor));
+                let cursor = TextView::utf16(&value, cursor);
                 let desired = NSRange::new(cursor.min(anchor), cursor.abs_diff(anchor));
                 let selection = self.selection();
                 if selection != desired {self.select(desired);}
             }
+            if self.markedTextRange().is_some() && let Some(previous) = previous.as_ref() {
+                snapshot.cursor = previous.cursor;
+                snapshot.anchor = previous.anchor;
+            }
         }
-        *self.ivars().snapshot.borrow_mut() = Some(text.clone());
-        if text.focused && !was_focused && !self.isFirstResponder() {self.becomeFirstResponder();}
-        if !text.focused && self.isEditable() && self.isFirstResponder() {self.resignFirstResponder();}
-        self.setContentOffset(CGPoint::ZERO);
+        if self.ivars().sequence.get() <= revision {
+            if text.focused && !was_focused && !self.isFirstResponder()
+                && !self.becomeFirstResponder() {snapshot.focused = false;}
+            if !text.focused && was_focused && self.isEditable() && self.isFirstResponder()
+                && !self.resignFirstResponder() {snapshot.focused = true;}
+        } else {
+            // A newer native interaction may belong to another field. Defer this
+            // frame's focus request without forgetting it before the next frame.
+            snapshot.focused = was_focused;
+        }
+        *self.ivars().snapshot.borrow_mut() = Some(snapshot);
+        if !self.isEditable() {self.setContentOffset(CGPoint::ZERO);}
         self.ivars().applying.set(false);
     }
 
@@ -628,9 +804,12 @@ impl TextView {
             let Ok(interaction) = interaction.downcast::<UITextSelectionDisplayInteraction>() else {
                 return false
             };
-            interaction.isActivated() && interaction.handleViews().iter().any(|handle| {
+            let cursor = interaction.cursorView();
+            interaction.isActivated() && (ContainerView::contains_handle(
+                &cursor, self.convertPoint_toView(point, Some(&cursor)),
+            ) || interaction.handleViews().iter().any(|handle| {
                 ContainerView::contains_handle(&handle, self.convertPoint_toView(point, Some(&handle)))
-            })
+            }))
         })
     }
 
@@ -658,8 +837,9 @@ impl TextView {
         });
     }
 
-    fn send_selection(&self) {
-        if !self.ready() || !self.isEditable() || !self.isFirstResponder() {return}
+    fn send_selection(&self, focus: Option<bool>) {
+        if !self.ready() || !self.isEditable()
+            || (focus != Some(false) && !self.isFirstResponder()) {return}
         let text = self.text().to_string();
         let selection = self.selection();
         let range = Range {
@@ -667,7 +847,7 @@ impl TextView {
             end: Self::utf8(&text, selection.location + selection.length),
         };
         let _ = self.ivars().sender.unbounded_send(Action::Selection {
-            id: self.ivars().id, text, range, revision: self.next_revision(),
+            id: self.ivars().id, text, range, revision: self.next_revision(), focus, layout: None,
         });
     }
 
@@ -714,6 +894,12 @@ impl TextView {
         let _ = self.ivars().sender.unbounded_send(Action::mouse(MouseEvent {
             position: Some(position), state,
         }, true));
+    }
+
+    fn send_pan(&self, position: Option<(f32, f32)>, state: MouseState) {
+        let _ = self.ivars().sender.unbounded_send(Action::Mouse {
+            event: MouseEvent {position, state}, touch: Some(Instant::now()),
+        });
     }
 
     fn utf8(text: &str, offset: usize) -> usize {

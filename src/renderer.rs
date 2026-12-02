@@ -39,9 +39,10 @@ impl maverick_os::Renderer for Renderer {
     fn update(&mut self, frame: Frame) -> bool {
         let size = self.window.physical();
         if size.width == 0 || size.height == 0 {return false}
-        self.native_text.get_or_insert_with(|| NativeText::new(&self.window, frame.sender, frame.revision))
-            .update(&frame.instructions, frame.revision);
-        self.renderer.update(frame.instructions, size.scale_factor as f32)
+        let instructions = self.native_text
+            .get_or_insert_with(|| NativeText::new(&self.window, frame.sender, frame.revision))
+            .update(frame.instructions, frame.revision);
+        self.renderer.update(instructions, size.scale_factor as f32)
     }
     fn draw(&mut self) -> bool {
         let size = self.window.physical();

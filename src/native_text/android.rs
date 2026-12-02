@@ -67,12 +67,12 @@ impl NativeText {
         }
     }
 
-    pub fn update(&mut self, instructions: &[Instruction], revision: u64) {
+    pub fn update(&mut self, instructions: Vec<Instruction>, revision: u64) -> Vec<Instruction> {
         let scale = self.window.physical().scale_factor as f32;
         let mut seen = HashSet::new();
         let mut retained = HashSet::new();
         let mut env = self.vm.attach_current_thread().unwrap();
-        for instruction in instructions {
+        for instruction in &instructions {
             let Item::Text(text) = &instruction.item else {continue};
             if !seen.insert(text.id) || text.spans.is_empty() {continue}
             let size = text.size();
@@ -162,6 +162,7 @@ impl NativeText {
             Self::close(&mut env, view);
             false
         });
+        instructions
     }
 
     fn close(env: &mut JNIEnv, view: &GlobalRef) {
@@ -192,7 +193,9 @@ impl NativeText {
         let sender = unsafe {
             env.get_rust_field::<_, _, UnboundedSender<Action>>(view, "events").unwrap().clone()
         };
-        let _ = sender.unbounded_send(Action::Selection {id, text, range, revision: revision as u64});
+        let _ = sender.unbounded_send(Action::Selection {
+            id, text, range, revision: revision as u64, focus: None, layout: None,
+        });
     }
 
     extern "system" fn replace(mut env: JNIEnv, view: JObject, id: JString, text: JString, start: i32, end: i32, revision: i64) {
