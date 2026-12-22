@@ -56,6 +56,39 @@ through the normal AIR service. `Instances<C>` remains the collection and event 
 one contract type. Creation goes through `air::Air::create`, and `Instance<C>::share`
 forwards to `air::Air::share`.
 
+Prism's `Instance::coalesced()` returns a live handle that reads the last published
+contract snapshot. Every applied incoming update publishes immediately, including history
+reads during catch-up, without waiting for a final `Subscribed` response. `next_snapshot()`
+wakes on a published change and establishes a current snapshot baseline, coalescing
+already-applied updates into one refresh instead of replaying each queued notification.
+It adds no timer and does not wait for future network responses. New contracts first
+expose their initialized shell; local sends and confirmed local writes also publish immediately.
+Catch-up is per contract, not an account-wide atomic snapshot.
+Ordinary instance reads and action-result streams keep their existing behavior.
+The published snapshot is transient and does not change the saved contract format.
+
+`Air::loaded().await` waits for catalog and inbox discovery, then for every discovered
+instance of the contract types registered through `instances()` to reach its validated
+subscription boundary. Register required types before waiting. Registration and discovery
+mark unfinished instances before publishing their locations; initialized cached data alone
+does not satisfy the barrier. Readiness is transient, resets on cold restore, and is reported
+only when it changes. The existing serialized AIR cache format is unchanged. This observes
+the current synchronization boundary without a timer; external media downloads are separate.
+
+Application resume and foreground focus request a transport refresh through the same shared AIR
+handle. Resume uses Maverick's `Input::Resumed` because iPhone activation can keep the same key
+window without another focus event. It requests recovery immediately rather than waiting for
+the transport to detect a stale connection.
+AIR Server also detects long runtime pauses, including iPhone suspension without a
+window-focus event, and resumes the existing session. Pending sends and incoming
+subscriptions keep their original receivers. If a client worker unexpectedly stops,
+RAMP retires it and reopens unfinished requests instead of panicking on the closed
+response stream. Retries preserve the original signed record and key; AIR reconciles
+an already committed write without creating a second application message.
+
+The sibling `air_server` dependency supplies this recovery API. Applications that also
+depend on AIR Server directly should patch it to the same checkout, as Orange does.
+
 The bridge saves a newly initialized instance, then saves the catalog and publishes its location.
 Existing initialized instance caches are reused. The new account state uses a fresh `AirState`
 cache; the previous `InboxState` cache is not migrated. Server-synchronized locations are
@@ -70,7 +103,14 @@ instance.notify(true);
 instance.notify(false);
 ```
 
-Notifications default to false for new instances. The flag is shared by all clones of
+`Instances::notify_new(enabled)` sets an initial preference for new instances of a contract
+type, including those discovered later. Explicit settings and restored preferences take
+precedence. Otherwise notifications default to false. The existing catalog and instance
+services apply this default without an additional service or preference contract.
+
+`Instance::notifications_enabled()` reads the saved setting without consuming pending
+updates. Changing the setting also wakes snapshot observers so mute controls can refresh.
+The flag is shared by all clones of
 that instance and is independent of other instances. Calling `notify(false)` removes its remote
 watch. Each instance keeps an `air_notifications::Subscription` that decides when to alert,
 watch, acknowledge, or remove a watch. The enabled flag is saved with the instance cache and
@@ -79,6 +119,9 @@ the installation and is not saved in the contract. The normal instance service e
 there is no separate application notification client or per-instance notification service.
 
 Instance caches use the `ramp2::air::InstanceState` namespace with the saved notification flag.
+Restoration uses each contract's concrete Postcard decoder, then reads the remaining pending-count
+and notification fields. This avoids erased deserialization for every byte of cached media while
+preserving the existing cache format.
 The previous `ramp2::air::instances::InstanceState` caches are not read or migrated. Instances
 rebuild from their server history; unsent work in previous instance caches is not recovered.
 
@@ -88,6 +131,15 @@ sends `Input::Notification(header, body)`, which RAMP broadcasts as `prism::even
 In the background, Maverick posts a native device notification. The built-in alert is generic;
 Maverick's `hardware.notifier()` returns a clonable `Notify` handle for custom local content through
 `notify.notify(header, body)`. Services receive that handle during setup and do not retain Hardware.
+
+RAMP clears delivered system notifications and their app-icon badge when the application starts,
+resumes, or its window regains focus, through Maverick's `Notify::clear()`. Maverick forwards
+`Input::Resumed` separately because iPhone scene activation need not change the key window.
+This does not mark messages read or change in-app unread badges.
+Apple notification authorization includes badges, and background
+local alerts set the badge to 1 as an indicator rather than an unread count. Remote APNs alerts
+also need `"badge": 1` in their server-generated `aps` payload; rebuilding the app does not change
+the running AIR notification server. Linux notification clearing is not implemented yet.
 
 RAMP holds one shared notification contract per AIR identity, installation, and application
 configuration through its own `air::Instance`, using the same instance and account services as other
@@ -185,8 +237,9 @@ owns the core player and schedules updates, publishing snapshots through Maveric
 system. The core `media::Player` owns the clock, seeking, loop/live modes, decoding, and output
 samples; Maverick's `Speaker` owns the device queue and native audio session. Ramp connects
 these capabilities and reports playback state through Maverick's native `Playback` adapter.
-`frame()` establishes this handle's snapshot baseline; `next().await` returns the next update
-after it. Clones share playback while retaining independent subscriptions, and dropping the
+`frame()` establishes this handle's snapshot baseline; `next().await` waits for an update
+after it and returns the latest frame, coalescing updates missed while a page was inactive.
+Clones share playback while retaining independent subscriptions, and dropping the
 last handle stops its service and output. Displayed video retains its `Arc<VideoFrame>`
 without copying pixels. Camera and microphone handles yield raw timestamped frames through
 `next().await`; applications choose whether to preview them, insert them into a timeline, or both.

@@ -25,20 +25,25 @@
 - Put traits without implementations first in the traits section, before traits with implementations.
 - Place trait implementations directly below the implemented trait's definition. For a blanket implementation of one trait for any type implementing another trait, place it below the bound trait instead; for example, place `impl<T: Source> Target for T` directly below `Source`.
 - Order methods in each trait implementation to match their order in the trait definition.
+- Do not use unconditional `loop {}` blocks. Use `for` for iteration or `while` with an explicit continuation condition.
 - Never write free-standing functions. Put behavior and constructors in associated methods or trait implementations on their owning types.
 - Use the concrete type's name for associated function calls and enum variants instead of `Self::...`.
 - Treat extra parameters, types, helpers, shared pointers, and abstractions as costly. Prefer direct methods.
+- Inline values used only once immediately after construction instead of assigning temporary variables. Retain bindings when required for reuse, ownership, borrow lifetimes, evaluation order, or a clearer substantial branch.
 - Before creating a new file or introducing a new structure, ask an explicit question and receive approval. Explain its purpose and effect on the interface so additions remain understandable; general task approval alone does not approve these additions.
 - Reuse existing library adapters instead of duplicating them in helper structures; keep cohesive state directly in its owner when possible.
 - Simplify APIs with long argument lists. When many values travel together, model the state they represent instead of passing them separately; discuss exceptional cases before retaining a long parameter list.
 - Design data structures and API inputs to represent only supported, necessary possibilities; remove optional state when absence no longer has a purpose.
 - Use enums for finite choices instead of strings or other broad input types with unsupported values. Prefer compile-time validation and exhaustive handling whenever the type system can express the constraint.
+- Use named enum variants instead of booleans for configuration modes so callers state their choice explicitly.
 - Keep enum variants to distinct representations. Express presets through constructor functions when existing variants can represent them.
 - Keep configuration specific to an enum variant in that variant, rather than accepting separate parameters that other variants ignore.
 - Extract a helper only when it is reused and names a problem of its own; prefer methods.
 - Do not split one operation into wrapper types or a sequence of one-step setup methods.
 - Prefer direct constructor parameters over traits added only to normalize constructor signatures.
 - Supply initial settings and callbacks during construction; use mutation methods for runtime changes, not post-construction setup.
+- Return related live values together from an existing constructor callback instead of adding separate callbacks or bypassing the constructor.
+- Numeric, date, and time inputs start ready for typing. Pages with several inputs focus one numeric field initially and transfer focus when another field is selected.
 - Interfaces that only operate on global state should be stateless and should not return an instance or handle.
 - Group cohesive behavior in its owning module; reassess boundaries after simplification and consolidate small related modules.
 - Keep closely related implementations in the same file. Introduce submodules only for substantially different responsibilities or a clearly more compact organization.
@@ -49,11 +54,12 @@
 - Avoid modules that merely wrap or forward the primary implementation. Introduce modules for substantial, distinct responsibilities.
 - Migrate dependency layers from the bottom up; place shared code below its consumers to avoid dependency cycles.
 - Keep shared contracts independent of their consumers and platform implementations. Convert layer-specific values at integration boundaries so reusing a contract does not require unrelated application code.
+- Keep service executables, deployment tooling and records in the shared service project. App crates contain only the configuration needed by their App implementation. Export that public configuration instead of duplicating per-app server wrappers; retain credentials on the service host.
 - Use local path dependencies when developing related crates together. Version requirements are not mandatory; use registry or Git dependencies when those sources fit the workflow.
 - Remove unused dependencies and disable unused dependency features. Make dependencies used only by a particular feature optional and enable them through that feature.
 - Do not use pub(super) or pub(in ...). Allow pub(crate) only on associated `new` constructors for types constructed inside the crate and handed out through public APIs. Keep implementation fields private and expose deliberate pub APIs between modules.
 - Do not use `#[doc(hidden)]` to conceal public implementation details. Use actual privacy and module boundaries. If an item cannot be made private, explain which callers need it and why public access is required.
-- Prefer concrete types when implementations are known; add generics only for actual interchangeability. Keep input-only generic parameters on constructors or methods when the owner stores a concrete representation.
+- Prefer concrete types when implementations are known; retain type parameters only when required by a trait or genuinely necessary for interchangeable implementations. Do not parameterize shared definitions just to substitute platform-specific data. Keep input-only generic parameters on constructors or methods when the owner stores a concrete representation.
 - Derive standard traits when their field-based behavior is sufficient.
 - Express standard operations through their standard traits, such as PartialEq and Eq for equality and Deref for access to an underlying value, instead of equivalent custom methods.
 - Prefer public fields for plain data values over constructors and trivial getters. Keep methods for derived values or behavior, and validate raw data where an operation consumes it.
@@ -69,6 +75,10 @@
 - Name command-line interface structures `Cli` and refer to them through their owning module paths.
 - Keep corresponding frontend and backend APIs aligned in ownership, names, parameters, and behavior. Ask for explicit approval before introducing a difference.
 - Resolve higher-level configuration in the owner and pass only required inputs to its implementations.
+- Keep an icon's notification badge in its icon configuration, not in separate page or header fields.
+- Keep avatar flair optional; plain avatar displays must not require an action or status marker.
+- Use the represented entity's icon when an avatar has no photo; groups use the group icon.
+- Configure optional root features on the root itself rather than through separate app-wide methods.
 - Collection-gathering methods return collections instead of accepting mutable output vectors.
 - Generate related macro variants from one recursive declaration instead of manually listing repetitive invocations.
 
@@ -98,6 +108,14 @@
 - Keep demos in the library crate's `src/main.rs`, self-contained and focused on the public API.
 - Do not create separate demo projects or extra example files. Reuse application setup provided by the framework.
 - Keep layout, rendering, input, and platform responsibilities with their appropriate owners.
+- Keep data-subscription filtering with the data APIs; activities consume those subscriptions.
+- Keep application definitions and validation independent of rendering and platform crates. Presentation adapters consume semantic content, questions, and actions; core APIs must not require native UI types or depend on UI toolkits, directly or transitively.
+- App entry points return the bridge's concrete application type; keep drawable adaptation inside the bridge.
+- Keep domain actions and workflow decisions in the presentation-independent core. Adapters supply platform capabilities and present outcomes; they must not duplicate decisions such as creating a conversation or validating a sequence of answers.
+- Name shared interaction units independently of their presentation, such as steps and flows. Reserve page and other visual names for graphical implementations.
+- Page presentation variants share the same content composition and lifecycle; a different layout must not introduce a custom-content escape hatch.
+- Themes contain design resources only. Keep fetching, account state, and application policies in their own services.
+- Configure an app's theming through one method, including its design system, assets and visual resources.
 - In CLI tools, keep authored user-visible wording in `cli.rs` files. Working logic propagates structured errors and context upward; the CLI chooses how to describe them and drives the user interaction.
 - Present CLI setup as short, clearly separated steps with descriptive prompts. Display clickable links to setup pages instead of opening them automatically, and keep redirected output readable as plain text.
 - Keep framework-wide coordination queries internal rather than exposing them on public resource handles.
@@ -108,14 +126,27 @@
 - Let container drag gestures begin in unused interior space as well as their handles; give child controls and scrolling priority for the entire gesture when they use its initial press.
 - Report hardware actions as application inputs; let the application decide which objects receive those actions.
 - Let child controls emit events to their owner; keep application state and action handling in the owner instead of sharing mutable state with controls.
+- Keep form validation, submission and saving on the form's page. Read current input values when needed; do not cache flow field values, track unsaved edits, or restore saved input snapshots when navigating. Do not install a form-specific wrapper around every application.
+- Refresh page content independently of persistent bumpers and input controls; data updates must not recreate an active composer.
+- Prepare and retain attachment encoding on the local draft before submission. Use the service's existing pending-message state for the conversation placeholder and send status; do not add a separate sending queue or duplicate message state to the application context.
+- Open navigable pages before expensive content preparation; prepare images on background workers and apply results through the owning component's change listener. Never show loading text or indicators.
+- Pause video when navigating away from its page. Retain the player and playback position so returning shows the same paused frame.
+- Build long option lists through bounded scrolling windows. Keep selection and callback state on the owning control when rows are recycled.
+- Set up incremental rendering automatically inside collection controls and page composition; callers provide their content without manually wrapping items or installing loading callbacks.
 - Keep background services independent of UI contexts and general hardware interfaces; pass only the capabilities their work needs.
 - Normalize platform units and representations at integration boundaries; keep shared data neutral.
 - Scope credentials and mutable state to their owner; shared services must isolate unrelated owners.
+- Choose account visibility during account creation, not through an app-wide override of saved or linked accounts.
 - Follow OS-default device selection and native routing controls; add in-app selectors only when requested.
 - Keep platform-specific routing and session handling in native adapters; keep universal behavior shared.
 - Gate target-specific code only at module declarations for files named after that target.
 - Gate target-specific imports only when they import from those gated modules. Keep target checks out of shared implementations; expose matching platform interfaces instead.
 - Keep application-specific adjustments local to the resources they control, use neutral defaults, and leave system-wide settings unchanged unless explicitly requested.
+- Keep interface copy minimal and consistent with peer apps. Omit redundant counts, greetings, taglines, and explanations; use familiar labels such as Contacts, Profile, and New Contact instead of repeating protocol terminology.
+- Capitalize each word in button labels at the presentation boundary, preserving existing acronyms.
+- Present enum and choice inputs without a separate field heading; keep the activity title and option labels.
+- Do not display logos or wordmarks on app pages, except for app icons embedded in QR codes. Preserve the QR app icon when improving scanning reliability.
+- Use real, freely licensed stock photography in app screenshots; do not use AI-generated photography.
 - Platform adapters expose matching, complete interfaces and own native UI, configuration, conversions, and temporary resources; avoid wrappers that split their operations.
 - Expose capabilities through platform adapters while keeping native implementation types private. Do not export implementation aliases solely to make shared code compile across platforms.
 - Keep content and its validated metadata separate from processing and presentation state.
@@ -131,10 +162,15 @@
 - Preserve successes and per-item failures separately from cancellation; never silently omit failed items.
 - Expose errors callers can act on. The framework owns prerequisites, valid inputs, and supported outputs.
 - Validate user-selected content in the layer that owns the selection workflow, and keep correction or reselection there before passing valid data to consumers.
+- Construct forms from an ordered vector of fields. Read values by their zero-based position and match their value variants with `if let`; do not clone field definitions into callbacks or use string field identifiers.
+- Keep empty form fields free of validation errors. Empty required fields disable submission quietly; empty optional fields remain valid. Show validation errors only for nonempty invalid values.
+- Show chat composer problems through alerts in place of the composer; never display errors on message text inputs.
+- Use usernames and group names in status messages instead of generic references when those names are available.
 - Handle expected platform conditions internally when this preserves the user experience.
 - Keep prerequisites, permission checks, and expected best-effort failures in the layer that owns the operation; callers should express the action they need.
 - Make clone semantics clear: a shared handle shares state; independent instances need new state.
 - Cache lazy initialization in the shared state so repeated accesses and cloned handles reuse the same initialized value.
+- Initialize optional feature services when consumed. Application startup may register their configuration but should not construct unused services.
 - For updates delivered to independent consumers, prefer bounded fan-out; slow or unused consumers must not block producers or cause unbounded memory growth.
 - Idle or unused consumers must not crash background services. Classify failures when data is consumed using the recoverable-error and invariant rules below.
 
@@ -142,15 +178,15 @@
 
 - Define one input format and validate external data at the boundary, converting it to supported typed values before passing it to internal APIs. Keep unavoidable runtime parsing at that boundary rather than accepting unvalidated values throughout consumers.
 - Do not guard against values the platform cannot produce; raise real input-design problems instead.
-- Use recoverable errors only for realistically expected failures that callers can recover from. Panic on violated invariants, programming mistakes, and states so unlikely in intended use that they indicate a bug.
+- Use recoverable errors only for realistically expected failures that callers can recover from. Use ordinary unwrap calls for required values; do not add explicit validation-and-panic guards.
 - Do not make APIs fallible or add recovery paths solely for theoretical limits outside realistic use.
-- Prefer unwrap for simple invariant failures; avoid redundant state changes immediately before panicking.
 - If a public type promises valid content, validate it during fallible construction.
 - Keep recovery with the layer that understands the operation and owns the state needed to retry it.
-- Recover expected transient failures inside their owner using the simplest suitable mechanism. Panic when recovery is exhausted and the caller or user has no useful action, including when required persistent storage cannot be opened; do not invent recovery UI or replacement data.
+- Recover expected transient failures inside their owner using the simplest suitable mechanism. Required operations may use unwrap when the caller or user has no useful recovery action; do not invent recovery UI or replacement data.
 - Tolerate brief recoverable failures but expose sustained gaps; do not silently discard useful data.
 - Do not add unrequested fallback behavior or speculative features.
-- Ask for and receive explicit user approval before adding backward-compatibility or migration code. For configuration changes, prefer requesting the required values again over retaining legacy formats.
+- Bump contract versions when their stored schema changes. Do not add compatibility bridges, legacy aliases, old-schema readers, or migrations for contract changes. Contracts use their current schema directly; incompatible old contract data is intentionally unsupported.
+- For non-contract data, ask for and receive explicit user approval before adding backward-compatibility or migration code. For configuration changes, prefer requesting the required values again over retaining legacy formats.
 - Avoid dependencies added solely for unrequested alternatives to standard-library types.
 - Preserve public behavior and protocol compatibility unless a change is requested.
 - Keep lower-level resource establishment separate from higher-level protocols, request tracking, and recovery. Establish the resource first, then perform application-level negotiation through it.
@@ -158,7 +194,7 @@
 - Distinguish receipt from durable completion. Commit state changes and the results needed for recovery atomically.
 - Validate ownership when resuming an operation and prevent superseded owners from continuing to act.
 - For rendering and layout changes, verify transparency, clipping, and moving controls across their full range, including endpoints.
-- Always run `cargo clippy` for affected Rust crates before finishing code changes, covering the relevant targets and features. Address every warning; if a recommendation conflicts with this guide, ask before applying it or suppressing the warning.
-- Run necessary checks while working, then remove tests created for the task before finishing.
+- Leave application launching and testing to the user. Do not open applications or run builds, tests, linters, or other automated verification unless explicitly requested. Review source changes by reading the code instead.
+- When Rust verification is explicitly requested, include `cargo clippy` for the affected targets and features. Address every warning; if a recommendation conflicts with this guide, ask before applying it or suppressing the warning. Remove tests created for the task before finishing.
 - Run task virtual machines, simulators, and emulators in the background or on an unused desktop; do not cover the user's active workspace or take focus.
 - Shut down virtual machines, simulators, and emulators started for a task before finishing, unless explicitly asked to leave them running. Preserve instances that were already running before the task.

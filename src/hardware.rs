@@ -1,6 +1,6 @@
 use futures::future::LocalBoxFuture;
 use media::{Audio, AudioFrame, Image, Media, MediaFrame, Video, VideoFrame};
-use prism::hardware::{Cancelled, Data, PickResult, Visual};
+use prism::hardware::{Cancelled, Data, DeviceContact, PickResult, Visual};
 use prism::traits;
 
 use std::path::PathBuf;
@@ -10,6 +10,12 @@ use crate::Player;
 #[derive(Clone)]
 pub struct Hardware(pub maverick_os::Hardware);
 impl traits::Hardware for Hardware {
+    fn contacts_available(&self) -> bool {self.0.contacts_available()}
+    async fn all_contacts(&self) -> Result<Vec<DeviceContact>, String> {
+        self.0.all_contacts().await.map(|contacts| {
+            contacts.into_iter().map(Hardware::contact_from_maverick).collect()
+        })
+    }
     fn keyboard(&self) -> prism::hardware::Keyboard {
         prism::hardware::Keyboard::new(Keyboard(self.0.keyboard()))
     }
@@ -60,6 +66,14 @@ impl traits::Model for Model {
     }
 }
 impl Hardware {
+    fn contact_from_maverick(contact: maverick_os::DeviceContact) -> DeviceContact {
+        DeviceContact {
+            identifier: contact.identifier, name: contact.name, image: contact.image,
+            phones: contact.phones, emails: contact.emails, addresses: contact.addresses,
+            birthday: contact.birthday, details: contact.details,
+        }
+    }
+
     fn from_maverick(data: maverick_os::Data) -> Data {
         match data {
             maverick_os::Data::Text(text) => Data::Text(text),
@@ -102,6 +116,7 @@ picker!(maverick_os::Visual, Visual, |visual| match visual {
 picker!(Video, Video, std::convert::identity);
 picker!(Audio, Audio, std::convert::identity);
 picker!(PathBuf, PathBuf, std::convert::identity);
+picker!(maverick_os::DeviceContact, DeviceContact, Hardware::contact_from_maverick);
 
 #[derive(Clone)]
 pub struct Camera(maverick_os::Camera);

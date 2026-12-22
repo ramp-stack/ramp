@@ -16,7 +16,7 @@ use objc2_ui_kit::{
     UIEditMenuConfiguration, UIEditMenuInteraction, UIGestureRecognizer, UIGestureRecognizerDelegate,
     UIGestureRecognizerState, UILongPressGestureRecognizer, UIPanGestureRecognizer, UITapGestureRecognizer,
     UIMenuAutoFill, UIMenuBuilder,
-    UIScrollViewContentInsetAdjustmentBehavior, UIScrollViewDelegate, UITextAutocorrectionType,
+    UIScrollView, UIScrollViewContentInsetAdjustmentBehavior, UIScrollViewDelegate, UITextAutocorrectionType,
     UITextInput, UITextInteraction, UITextRange, UITextSelectionDisplayInteraction, UITextSelectionRect,
     UITextSpellCheckingType, UITextView, UITextViewDelegate, UITouch, UIView, UIPasteboard,
 };
@@ -109,7 +109,7 @@ impl NativeText {
                     CGPoint::new(left as f64 - clip_left, top as f64 - clip_top),
                     CGSize::new((right - left).max(0.0) as f64, (bottom - top).max(0.0) as f64),
                 ));
-                container.setHidden(right <= left || bottom <= top);
+                container.setHidden((right <= left || bottom <= top) && !view.scrolling_page());
                 let frame = CGRect::new(
                     CGPoint::new(origin.0 as f64 - clip_left, origin.1 as f64 - clip_top),
                     CGSize::new(vw.max(1.0) as f64, vh.max(1.0) as f64),
@@ -171,6 +171,14 @@ impl NativeText {
             // A stale clipped frame can omit the newly focused editor entirely.
             // Reconsider removal once its pending native update is acknowledged.
             if view.ivars().revision.get() > revision {return true}
+            if view.scrolling_page() {
+                // Keep the original UIKit touch target alive until its page pan ends.
+                let container = view.superview().unwrap().downcast::<ContainerView>().unwrap();
+                container.ivars().set(CGRect::ZERO);
+                container.setFrame(CGRect::new(container.frame().origin, CGSize::ZERO));
+                container.setHidden(false);
+                return true;
+            }
             if view.ivars().snapshot.borrow().as_ref().is_some_and(|text| text.focused)
                 && focused.is_none() && view.isFirstResponder() {
                 view.superview().unwrap().setHidden(true);
@@ -252,7 +260,24 @@ define_class!(
     struct TextView;
 
     unsafe impl NSObjectProtocol for TextView {}
-    unsafe impl UIScrollViewDelegate for TextView {}
+    unsafe impl UIScrollViewDelegate for TextView {
+        #[unsafe(method(scrollViewDidScroll:))]
+        fn scrolled(&self, _view: &UIScrollView) {
+            if !self.isEditable() {return;}
+            let offset = self.contentOffset();
+            let size = self.contentSize();
+            let bounds = self.bounds().size;
+            let target = if self.scrolling_page() {
+                CGPoint::ZERO
+            } else {
+                CGPoint::new(
+                    offset.x.clamp(0.0, (size.width - bounds.width).max(0.0)),
+                    offset.y.clamp(0.0, (size.height - bounds.height).max(0.0)),
+                )
+            };
+            if offset != target {self.setContentOffset(target);}
+        }
+    }
     unsafe impl UIGestureRecognizerDelegate for TextView {
         #[unsafe(method(gestureRecognizer:shouldReceiveTouch:))]
         fn receive_touch(&self, gesture: &UIGestureRecognizer, touch: &UITouch) -> bool {
@@ -530,6 +555,10 @@ define_class!(
 );
 
 impl TextView {
+    pub fn scrolling_page(&self) -> bool {
+        self.isEditable() && self.ivars().touch.get().is_some()
+    }
+
     fn can_paste_photo(&self) -> bool {
         self.ready() && self.isEditable() && unsafe {UIPasteboard::generalPasteboard().hasImages()}
     }
@@ -565,7 +594,9 @@ impl TextView {
         container.addSubview(&view);
         if text.cursor.is_some() {
             view.setAlwaysBounceVertical(true);
-            view.setBounces(false);
+            // Fitting editors still need UIKit to recognize pans for the page.
+            // The scroll delegate removes native overscroll instead of disabling recognition.
+            view.setBounces(true);
             unsafe {view.panGestureRecognizer().addTarget_action(&view, objc2::sel!(editorPan:));}
             return view;
         }

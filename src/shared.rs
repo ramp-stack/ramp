@@ -61,6 +61,9 @@ impl<S: Sharable> Shared<S> {
     pub fn load(&self) -> native::Ref<'_, S> {self.0.load().map(|state| &state.0)}
     pub fn try_next(&mut self) -> Option<S::Response> {self.0.try_next()}
     pub async fn next(&mut self) -> S::Response {self.0.next().await}
+    pub async fn next_snapshot(&mut self) -> native::Ref<'_, S> {
+        self.0.next_snapshot().await.map(|state| &state.0)
+    }
 }
 
 struct Init<S: Sharable> {

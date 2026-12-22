@@ -55,7 +55,7 @@ impl Player {
     pub fn is_playing(&self) -> bool {self.session.state.load().frame.playing}
     pub fn error(&self) -> Option<String> {self.session.state.load().error.clone()}
     pub fn frame(&self) -> media::Frame {self.frames.load().frame.clone()}
-    pub async fn next(&mut self) -> media::Frame {self.frames.next().await.frame}
+    pub async fn next(&mut self) -> media::Frame {self.frames.next_snapshot().await.frame.clone()}
 
     fn request(&self, request: Request) {
         let (reply, response) = oneshot::channel();
