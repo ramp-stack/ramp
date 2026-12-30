@@ -642,9 +642,9 @@ impl TextView {
         for gesture in gestures {
             if gesture.downcast_ref::<UITapGestureRecognizer>().is_some() {
                 gesture.setCancelsTouchesInView(false);
-                gesture.setDelaysTouchesBegan(false);
-                gesture.setDelaysTouchesEnded(false);
             }
+            gesture.setDelaysTouchesBegan(false);
+            gesture.setDelaysTouchesEnded(false);
         }
     }
 
@@ -967,6 +967,7 @@ define_class!(
                         let view: &UIView = &view;
                         Some(view.retain())
                     } else if CGRectContainsPoint(self.ivars().get(), point) {
+                        view.allow_tap_delivery();
                         view.hitTest_withEvent(local, event)
                     } else {None}
                 })
